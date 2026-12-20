@@ -1,6 +1,9 @@
 name: Build Polaris BakaSU Kernel
 
 on:
+  schedule:
+    # Daily at 06:00 CST (22:00 UTC), matching BakaSU's ~1-3 day commit cadence
+    - cron: '0 22 * * *'
   workflow_dispatch:
     inputs:
       bakasu_ref:
@@ -9,20 +12,91 @@ on:
         default: 'main'
         type: string
       publish_release:
-        description: 'Also publish a GitHub Release with flashable zip'
+        description: 'Publish GitHub Release with flashable AnyKernel3 zip'
         required: false
-        default: false
+        default: true
         type: boolean
+      force_build:
+        description: 'Rebuild even if this BakaSU kernel commit was already released'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: build-polaris-bakasu
+  cancel-in-progress: false
 
 permissions:
   contents: write
+  issues: write
 
 jobs:
+  check:
+    name: Check BakaSU kernel updates
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.detect.outputs.should_build }}
+      publish_release: ${{ steps.detect.outputs.publish_release }}
+      bakasu_ref: ${{ steps.detect.outputs.bakasu_ref }}
+      kernel_sha: ${{ steps.detect.outputs.kernel_sha }}
+      kernel_msg: ${{ steps.detect.outputs.kernel_msg }}
+      tag_name: ${{ steps.detect.outputs.tag_name }}
+    steps:
+      - name: Detect upstream BakaSU kernel/ changes
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          EVENT="${{ github.event_name }}"
+          REF="${{ github.event.inputs.bakasu_ref || 'main' }}"
+          FORCE="${{ github.event.inputs.force_build || 'false' }}"
+          if [ "$EVENT" = "schedule" ]; then
+            PUBLISH="true"
+            FORCE="false"
+          else
+            PUBLISH="${{ github.event.inputs.publish_release }}"
+            [ -n "$PUBLISH" ] || PUBLISH="true"
+          fi
+
+          # Query the latest commit in BakaSU that actually touched kernel/
+          API_JSON="$(curl -fsSL -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/Baka-SU/BakaSU/commits?path=kernel&sha=${REF}&per_page=1")"
+          KERNEL_SHA="$(echo "$API_JSON" | jq -r '.[0].sha[0:8]')"
+          KERNEL_MSG="$(echo "$API_JSON" | jq -r '.[0].commit.message | split("\n")[0]')"
+
+          if [ -z "$KERNEL_SHA" ] || [ "$KERNEL_SHA" = "null" ]; then
+            echo "Failed to resolve latest BakaSU kernel/ commit for ref=$REF" >&2
+            exit 1
+          fi
+
+          TAG_NAME="bakasu-${KERNEL_SHA}"
+          TAG_EXISTS="false"
+          if git ls-remote --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/${TAG_NAME}" | grep -q "${TAG_NAME}"; then
+            TAG_EXISTS="true"
+          fi
+
+          SHOULD_BUILD="true"
+          if [ "$TAG_EXISTS" = "true" ] && [ "$FORCE" != "true" ]; then
+            SHOULD_BUILD="false"
+          fi
+
+          echo "event=$EVENT ref=$REF kernel_sha=$KERNEL_SHA tag_exists=$TAG_EXISTS force=$FORCE -> should_build=$SHOULD_BUILD"
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "publish_release=$PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "bakasu_ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "kernel_sha=$KERNEL_SHA" >> "$GITHUB_OUTPUT"
+          echo "kernel_msg=$KERNEL_MSG" >> "$GITHUB_OUTPUT"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
   build:
+    name: Build & package kernel
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout kernel repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -33,7 +107,7 @@ jobs:
 
       - name: Cache & setup Android NDK r21e (Clang 9.0.9 + binutils 4.9)
         id: cache-ndk
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/ndk/android-ndk-r21e
           key: android-ndk-r21e-linux-x86_64
@@ -49,17 +123,41 @@ jobs:
 
       - name: Sync latest BakaSU & apply polaris 4.9 patch
         id: bakasu
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          REF="${{ github.event.inputs.bakasu_ref || 'main' }}"
+          set -euo pipefail
+          REF="${{ needs.check.outputs.bakasu_ref }}"
+          KERNEL_SHA="${{ needs.check.outputs.kernel_sha }}"
           rm -rf KernelSU drivers/kernelsu
           git clone https://github.com/Baka-SU/BakaSU.git KernelSU
           git -C KernelSU checkout "$REF"
-          BAKASU_SHA="$(git -C KernelSU rev-parse --short=8 HEAD)"
-          BAKASU_MSG="$(git -C KernelSU log -1 --pretty=%s)"
-          echo "sha=$BAKASU_SHA" >> "$GITHUB_OUTPUT"
-          echo "msg=$BAKASU_MSG" >> "$GITHUB_OUTPUT"
-          echo "BakaSU HEAD: $BAKASU_SHA ($BAKASU_MSG)"
-          git -C KernelSU apply --check "$GITHUB_WORKSPACE/polaris/patches/bakasu-polaris.patch"
+          HEAD_SHA="$(git -C KernelSU rev-parse --short=8 HEAD)"
+          HEAD_MSG="$(git -C KernelSU log -1 --pretty=%s)"
+          RECENT_KERNEL_LOG="$(git -C KernelSU log -n 8 --pretty='- `%h` %s (%cs)' -- kernel/)"
+
+          echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_msg=$HEAD_MSG" >> "$GITHUB_OUTPUT"
+          {
+            echo "kernel_log<<EOF"
+            echo "$RECENT_KERNEL_LOG"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          if ! PATCH_ERR="$(git -C KernelSU apply --check "$GITHUB_WORKSPACE/polaris/patches/bakasu-polaris.patch" 2>&1)"; then
+            echo "PATCH_CONFLICT:"
+            echo "$PATCH_ERR"
+            TITLE="[Auto-Build] BakaSU ${KERNEL_SHA} 补丁冲突需人工适配"
+            EXISTING="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "$TITLE in:title" --json number --jq '.[0].number // empty')"
+            if [ -z "$EXISTING" ]; then
+              gh issue create -R "$GITHUB_REPOSITORY" \
+                --title "$TITLE" \
+                --body "$(printf '自动巡检检测到上游 BakaSU `kernel/` 更新至 `%s`（HEAD `%s`），但 `polaris/patches/bakasu-polaris.patch` 应用冲突。\n\n- Workflow Run: %s/actions/runs/%s\n\n```\n%s\n```' \
+                  "$KERNEL_SHA" "$HEAD_SHA" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$PATCH_ERR")"
+            fi
+            exit 1
+          fi
+
           git -C KernelSU apply "$GITHUB_WORKSPACE/polaris/patches/bakasu-polaris.patch"
           ln -s ../KernelSU/kernel drivers/kernelsu
 
@@ -70,6 +168,7 @@ jobs:
           KBUILD_BUILD_TIMESTAMP: "Thu Nov 2 16:15:51 CST 2023"
           KBUILD_BUILD_VERSION: "1"
         run: |
+          set -euo pipefail
           NDK="$HOME/ndk/android-ndk-r21e"
           export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$NDK/toolchains/aarch64-linux-android-4.9/prebuilt/linux-x86_64/bin:$NDK/toolchains/arm-linux-androideabi-4.9/prebuilt/linux-x86_64/bin:$PATH"
           mkdir -p out
@@ -98,11 +197,11 @@ jobs:
       - name: Package AnyKernel3 flashable zip
         id: pack
         run: |
+          set -euo pipefail
           DATE_TAG="$(date -u +%Y%m%d)"
-          BAKASU_SHA="${{ steps.bakasu.outputs.sha }}"
-          ZIP_NAME="AK3-polaris-hyperos-4.9.276-perf-bakasu-${BAKASU_SHA}-${DATE_TAG}.zip"
+          KERNEL_SHA="${{ needs.check.outputs.kernel_sha }}"
+          ZIP_NAME="AK3-polaris-hyperos-4.9.276-perf-bakasu-${KERNEL_SHA}-${DATE_TAG}.zip"
           echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
-          echo "tag=bakasu-${BAKASU_SHA}-${DATE_TAG}" >> "$GITHUB_OUTPUT"
 
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git out/ak3
           rm -rf out/ak3/.git
@@ -117,20 +216,32 @@ jobs:
           ls -lh release/
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: polaris-bakasu-${{ steps.bakasu.outputs.sha }}
+          name: polaris-bakasu-${{ needs.check.outputs.kernel_sha }}
           path: release/*
           retention-days: 30
 
-      - name: Publish GitHub Release (optional)
-        if: ${{ github.event.inputs.publish_release == 'true' }}
-        uses: softprops/action-gh-release@v2
+      - name: Publish GitHub Release
+        if: needs.check.outputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.pack.outputs.tag }}
-          name: "Polaris HyperOS Kernel (BakaSU ${{ steps.bakasu.outputs.sha }})"
+          tag_name: ${{ needs.check.outputs.tag_name }}
+          name: "Polaris HyperOS Kernel (BakaSU ${{ needs.check.outputs.kernel_sha }})"
+          make_latest: true
           body: |
-            - **Base kernel**: `4.9.276-perf-gd5d1f875e6f9` (Xiaomi MIX 2S / `polaris`, HyperOS Android 13)
-            - **BakaSU commit**: `${{ steps.bakasu.outputs.sha }}` — ${{ steps.bakasu.outputs.msg }}
-            - **Features**: Enforcing SELinux, KPTI & branch predictor hardening, LZ4 ZRAM, PSI, OverlayFS, Seccomp 2 preserved, Wi-Fi DFS / BT / Haptics fixes, kernel-level hidden-UID prio filter & KSU AVC audit suppression.
+            ### 构建信息
+            - **机型与基线**: Xiaomi MIX 2S (`polaris`) · HyperOS Android 13 · `4.9.276-perf-gd5d1f875e6f9`
+            - **BakaSU 内核提交**: `${{ needs.check.outputs.kernel_sha }}` — ${{ needs.check.outputs.kernel_msg }}
+            - **BakaSU 仓库 HEAD**: `${{ steps.bakasu.outputs.head_sha }}` — ${{ steps.bakasu.outputs.head_msg }}
+            - **刷机包**: `${{ steps.pack.outputs.zip_name }}`
+
+            ### 内核特性
+            - Enforcing SELinux + KPTI / 分支预测硬化 + `Seccomp: 2` 保留
+            - LZ4/LZ4HC ZRAM（默认 `lz4`）+ PSI + OverlayFS
+            - 5GHz DFS Wi-Fi / 蓝牙 / `pmi8998` 振动马达内核级修复
+            - `/proc/cmdline` 净化、`/proc/config.gz` 脱敏、`u:r:ksu:s0` AVC 静音、定向隐藏 UID 优先级过滤
+
+            ### BakaSU 近期 `kernel/` 变更
+            ${{ steps.bakasu.outputs.kernel_log }}
           files: release/*
