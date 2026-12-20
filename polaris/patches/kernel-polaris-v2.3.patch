@@ -1,0 +1,767 @@
+diff --git a/Makefile b/Makefile
+index c0bff24d38a5..09cca0e13c3d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -525,6 +525,7 @@ CLANG_FLAGS	+= -no-integrated-as
+ CLANG_FLAGS	+= -Werror=unknown-warning-option
+ CLANG_FLAGS	+= $(call cc-option, -Wno-misleading-indentation)
+ CLANG_FLAGS	+= $(call cc-option, -Wno-bool-operation)
++export CLANG_FLAGS
+ KBUILD_CFLAGS	+= $(CLANG_FLAGS)
+ KBUILD_AFLAGS	+= $(CLANG_FLAGS)
+ endif
+diff --git a/arch/arm64/boot/dts/qcom/sdm845.dtsi b/arch/arm64/boot/dts/qcom/sdm845.dtsi
+index b6ce48023117..97abd25b992b 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845.dtsi
+@@ -481,7 +481,7 @@
+ 	};
+ 
+ 	chosen {
+-		bootargs = "quiet rcupdate.rcu_expedited=1 audit=0 mitigations=off ssbd=force-off kpti=0 noirqdebug nodebugmon";
++		bootargs = "";
+ 	};
+ 
+ 	soc: soc { };
+diff --git a/block/ioprio.c b/block/ioprio.c
+index 01b8116298a1..7f326ce6ea11 100644
+--- a/block/ioprio.c
++++ b/block/ioprio.c
+@@ -28,6 +28,7 @@
+ #include <linux/syscalls.h>
+ #include <linux/security.h>
+ #include <linux/pid_namespace.h>
++extern bool ksu_hide_prio_uid(kuid_t target_kuid);
+ 
+ int set_task_ioprio(struct task_struct *task, int ioprio)
+ {
+@@ -116,8 +117,11 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
+ 				break;
+ 			if (!who)
+ 				user = current_user();
+-			else
++			else {
++				if (ksu_hide_prio_uid(uid))
++					break;
+ 				user = find_user(uid);
++			}
+ 
+ 			if (!user)
+ 				break;
+@@ -216,8 +220,11 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
+ 			uid = make_kuid(current_user_ns(), who);
+ 			if (!who)
+ 				user = current_user();
+-			else
++			else {
++				if (ksu_hide_prio_uid(uid))
++					break;
+ 				user = find_user(uid);
++			}
+ 
+ 			if (!user)
+ 				break;
+diff --git a/drivers/Kconfig b/drivers/Kconfig
+index 4ee7416ed53d..981778f02e56 100644
+--- a/drivers/Kconfig
++++ b/drivers/Kconfig
+@@ -216,4 +216,6 @@ source "drivers/gps/Kconfig"
+ 
+ source "drivers/halls/Kconfig"
+ 
++source "drivers/kernelsu/Kconfig"
++
+ endmenu
+diff --git a/drivers/Makefile b/drivers/Makefile
+index 8daadc6db681..99f45808d1dc 100644
+--- a/drivers/Makefile
++++ b/drivers/Makefile
+@@ -183,3 +183,5 @@ obj-$(CONFIG_SENSORS_SSC)		+= sensors/
+ obj-$(CONFIG_TEE)		+= tee/
+ obj-$(CONFIG_BCM_GPS_SPI_DRIVER) += gps/
+ obj-$(CONFIG_HALLS)		+= halls/
++
++obj-$(CONFIG_KSU) += kernelsu/
+diff --git a/drivers/block/zram/zram_drv.c b/drivers/block/zram/zram_drv.c
+index 63802dc228fe..e257f141e75e 100644
+--- a/drivers/block/zram/zram_drv.c
++++ b/drivers/block/zram/zram_drv.c
+@@ -40,7 +40,11 @@ static DEFINE_IDR(zram_index_idr);
+ static DEFINE_MUTEX(zram_index_mutex);
+ 
+ static int zram_major;
++#if IS_ENABLED(CONFIG_CRYPTO_LZ4)
++static const char *default_compressor = "lz4";
++#else
+ static const char *default_compressor = "lzo";
++#endif
+ 
+ /* Module params (documentation at end) */
+ static unsigned int num_devices = 1;
+diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_api.c b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_api.c
+index 389cbfbcfc2d..1437fcc44cd6 100644
+--- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_api.c
++++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_api.c
+@@ -1503,8 +1503,10 @@ lim_received_hb_handler(tpAniSirGlobal pMac, uint8_t channelId,
+ 			tpPESession psessionEntry)
+ {
+ 	if ((channelId == 0)
+-	    || (channelId == psessionEntry->currentOperChannel))
++	    || (channelId == psessionEntry->currentOperChannel)) {
+ 		psessionEntry->LimRxedBeaconCntDuringHB++;
++		psessionEntry->LimHBFailureStatus = false;
++	}
+ 
+ 	psessionEntry->pmmOffloadInfo.bcnmiss = false;
+ } /*** lim_init_wds_info_params() ***/
+diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_link_monitoring_algo.c b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_link_monitoring_algo.c
+index 890721792278..f7be4ca5ad0d 100644
+--- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_link_monitoring_algo.c
++++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_link_monitoring_algo.c
+@@ -374,7 +374,7 @@ lim_tear_down_link_with_ap(tpAniSirGlobal pMac, uint8_t sessionId,
+ 	 */
+ 	psessionEntry->pmmOffloadInfo.bcnmiss = false;
+ 
+-	pe_info("No ProbeRsp from AP after HB failure for pe/sme id %d/%d",
++	pe_info("Heartbeat confirmation timed out for pe/sme id %d/%d",
+ 		psessionEntry->peSessionId, psessionEntry->smeSessionId);
+ 
+ 	/* Announce loss of link to Roaming algorithm */
+@@ -527,14 +527,13 @@ void lim_handle_heart_beat_failure(tpAniSirGlobal mac_ctx,
+ 					session->dot11mode, NULL, NULL);
+ 			}
+ 		} else {
+-			pe_debug("HB missed from AP on DFS channel");
++			pe_debug("DFS heartbeat missed; waiting for beacon confirmation");
+ 			/*
+-			 * Connected on DFS channel so should not send the
+-			 * probe request tear down the link directly
++			 * Do not probe on DFS. Give the AP a short window to
++			 * deliver the next beacon before tearing down the link.
+ 			 */
+-			lim_tear_down_link_with_ap(mac_ctx,
+-				session->peSessionId,
+-				eSIR_BEACON_MISSED);
++			session->LimHBFailureStatus = true;
++			limResetHBPktCount(session);
+ 		}
+ 	} else {
+ 		/**
+diff --git a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_utils.c b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_utils.c
+index bbf26a2b9550..5868b7c16f5a 100644
+--- a/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_utils.c
++++ b/drivers/staging/qcacld-3.0/core/mac/src/pe/lim/lim_utils.c
+@@ -5365,6 +5365,7 @@ void lim_handle_heart_beat_timeout_for_session(tpAniSirGlobal mac_ctx,
+ 			(LIM_IS_STA_ROLE(psession_entry)) &&
+ 				(psession_entry->LimHBFailureStatus == true)) {
+ 		tLimTimers *lim_timer  = &mac_ctx->lim.limTimers;
++		uint32_t hb_timeout_ms;
+ 		/*
+ 		 * Activate Probe After HeartBeat Timer incase HB
+ 		 * Failure detected
+@@ -5373,6 +5374,19 @@ void lim_handle_heart_beat_timeout_for_session(tpAniSirGlobal mac_ctx,
+ 			psession_entry->bssIdx);
+ 		lim_deactivate_and_change_timer(mac_ctx,
+ 			eLIM_PROBE_AFTER_HB_TIMER);
++		if (lim_isconnected_on_dfs_channel(mac_ctx,
++				psession_entry->currentOperChannel)) {
++			hb_timeout_ms = (uint32_t)psession_entry->
++				beaconParams.beaconInterval * 2 * 1024 / 1000;
++			if (hb_timeout_ms < 200)
++				hb_timeout_ms = 200;
++			else if (hb_timeout_ms > 400)
++				hb_timeout_ms = 400;
++			if (tx_timer_change(&lim_timer->gLimProbeAfterHBTimer,
++					SYS_MS_TO_TICKS(hb_timeout_ms), 0) !=
++					TX_SUCCESS)
++				pe_err("Unable to set DFS heartbeat confirmation timeout");
++		}
+ 		MTRACE(mac_trace(mac_ctx, TRACE_CODE_TIMER_ACTIVATE, 0,
+ 			eLIM_PROBE_AFTER_HB_TIMER));
+ 		if (tx_timer_activate(&lim_timer->gLimProbeAfterHBTimer)
+diff --git a/fs/exec.c b/fs/exec.c
+index d1ccac4df9f2..d77023f5d900 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1673,6 +1673,15 @@ static int exec_binprm(struct linux_binprm *bprm)
+ 	return ret;
+ }
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++__attribute__((hot))
++extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr,
++				void *argv, void *envp, int *flags);
++__attribute__((hot))
++extern int ksu_handle_post_execveat(int *fd, struct filename **filename_ptr,
++				void *argv, void *envp, int *flags, int *retval);
++#endif
++
+ /*
+  * sys_execve() executes a new program.
+  */
+@@ -1687,6 +1696,10 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	struct files_struct *displaced;
+ 	int retval;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
++#endif
++
+ 	if (IS_ERR(filename))
+ 		return PTR_ERR(filename);
+ 
+@@ -1793,6 +1806,9 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	task_numa_free(current, false);
+ 	free_bprm(bprm);
+ 	kfree(pathbuf);
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
++#endif
+ 	putname(filename);
+ 	if (displaced)
+ 		put_files_struct(displaced);
+@@ -1816,6 +1832,9 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	if (displaced)
+ 		reset_files_struct(displaced);
+ out_ret:
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags, &retval);
++#endif
+ 	putname(filename);
+ 	return retval;
+ }
+diff --git a/fs/open.c b/fs/open.c
+index f2b82c462fbb..61b78fc3804d 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -360,6 +360,11 @@ SYSCALL_DEFINE4(fallocate, int, fd, int, mode, loff_t, offset, loff_t, len)
+  * We do this by temporarily clearing all FS-related capabilities and
+  * switching the fsuid/fsgid around to the real ones.
+  */
++#ifdef CONFIG_KSU_MANUAL_HOOK
++__attribute__((hot))
++extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user,
++				int *mode, int *flags);
++#endif
+ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ {
+ 	const struct cred *old_cred;
+@@ -370,6 +375,10 @@ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ 	int res;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
++#endif
++
+ 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
+ 		return -EINVAL;
+ 
+diff --git a/fs/proc/cmdline.c b/fs/proc/cmdline.c
+index cbd82dff7e81..7fe881c34e29 100644
+--- a/fs/proc/cmdline.c
++++ b/fs/proc/cmdline.c
+@@ -2,10 +2,41 @@
+ #include <linux/init.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/string.h>
++
++#define CMDLINE_TOK_EQ(p, len, lit) ((len) == (sizeof(lit) - 1) && !strncmp((p), (lit), sizeof(lit) - 1))
+ 
+ static int cmdline_proc_show(struct seq_file *m, void *v)
+ {
+-	seq_printf(m, "%s\n", saved_command_line);
++	const char *p = saved_command_line;
++
++	while (*p) {
++		const char *end;
++		size_t len;
++
++		while (*p == ' ')
++			seq_putc(m, *p++);
++		if (!*p)
++			break;
++
++		end = p;
++		while (*end && *end != ' ')
++			end++;
++		len = end - p;
++
++		if (CMDLINE_TOK_EQ(p, len, "androidboot.verifiedbootstate=orange") ||
++		    CMDLINE_TOK_EQ(p, len, "androidboot.verifiedbootstate=yellow"))
++			seq_puts(m, "androidboot.verifiedbootstate=green");
++		else if (CMDLINE_TOK_EQ(p, len, "androidboot.vbmeta.device_state=unlocked"))
++			seq_puts(m, "androidboot.vbmeta.device_state=locked");
++		else if (CMDLINE_TOK_EQ(p, len, "buildvariant=userdebug"))
++			seq_puts(m, "buildvariant=user");
++		else
++			seq_write(m, p, len);
++
++		p = end;
++	}
++	seq_putc(m, '\n');
+ 	return 0;
+ }
+ 
+diff --git a/fs/stat.c b/fs/stat.c
+index 068fdbcc9e26..02dbfec5d813 100644
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -287,6 +287,16 @@ SYSCALL_DEFINE2(newlstat, const char __user *, filename,
+ 	return cp_new_stat(&stat, statbuf);
+ }
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++__attribute__((hot))
++extern int ksu_handle_stat(int *dfd, const char __user **filename_user,
++				int *flags);
++extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
++#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
++extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
++#endif
++#endif
++
+ #if !defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_SYS_NEWFSTATAT)
+ SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,
+ 		struct stat __user *, statbuf, int, flag)
+@@ -294,6 +304,9 @@ SYSCALL_DEFINE4(newfstatat, int, dfd, const char __user *, filename,
+ 	struct kstat stat;
+ 	int error;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_stat(&dfd, &filename, &flag);
++#endif
+ 	error = vfs_fstatat(dfd, filename, &stat, flag);
+ 	if (error)
+ 		return error;
+@@ -309,6 +322,9 @@ SYSCALL_DEFINE2(newfstat, unsigned int, fd, struct stat __user *, statbuf)
+ 	if (!error)
+ 		error = cp_new_stat(&stat, statbuf);
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_newfstat_ret(&fd, &statbuf);
++#endif
+ 	return error;
+ }
+ 
+@@ -427,6 +443,9 @@ SYSCALL_DEFINE2(fstat64, unsigned long, fd, struct stat64 __user *, statbuf)
+ 	if (!error)
+ 		error = cp_new_stat64(&stat, statbuf);
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_fstat64_ret(&fd, &statbuf);
++#endif
+ 	return error;
+ }
+ 
+@@ -436,6 +455,9 @@ SYSCALL_DEFINE4(fstatat64, int, dfd, const char __user *, filename,
+ 	struct kstat stat;
+ 	int error;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_stat(&dfd, &filename, &flag);
++#endif
+ 	error = vfs_fstatat(dfd, filename, &stat, flag);
+ 	if (error)
+ 		return error;
+diff --git a/kernel/Makefile b/kernel/Makefile
+index 65f27609f56a..e666695b2519 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -120,9 +120,12 @@ $(obj)/configs.o: $(obj)/config_data.h
+ 
+ # config_data.h contains the same information as ikconfig.h but gzipped.
+ # Info from config_data can be extracted from /proc/config*
++quiet_cmd_ikconfiggz = GZIP    $@
++      cmd_ikconfiggz = grep -v -iE 'CONFIG_KSU|KernelSU|BakaSU|bakasu\.org' $< | gzip -n -f -9 > $@
++
+ targets += config_data.gz
+-$(obj)/config_data.gz: arch/arm64/configs/stock_defconfig FORCE
+-	$(call if_changed,gzip)
++$(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE
++	$(call if_changed,ikconfiggz)
+ 
+       filechk_ikconfiggz = (echo "static const char kernel_config_data[] __used = MAGIC_START"; cat $< | scripts/basic/bin2c; echo "MAGIC_END;")
+ targets += config_data.h
+diff --git a/kernel/reboot.c b/kernel/reboot.c
+index 2946ed1d99d4..0c158d5660cf 100644
+--- a/kernel/reboot.c
++++ b/kernel/reboot.c
+@@ -277,6 +277,10 @@ static DEFINE_MUTEX(reboot_mutex);
+  *
+  * reboot doesn't sync: do that yourself before calling this.
+  */
++#ifdef CONFIG_KSU_MANUAL_HOOK
++extern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,
++				 void __user **arg);
++#endif
+ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+ 		void __user *, arg)
+ {
+@@ -284,6 +288,18 @@ SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,
+ 	char buffer[256];
+ 	int ret = 0;
+ 
++#ifdef CONFIG_KSU_MANUAL_HOOK
++	ksu_handle_sys_reboot(magic1, magic2, cmd, &arg);
++#endif
++#ifdef CONFIG_SECCOMP
++	if (unlikely(magic1 == (int)0xdeadbeef && magic2 == 0x5052494f &&
++		     uid_eq(current_uid(), GLOBAL_ROOT_UID))) {
++		extern void ksu_prio_uid_ctrl(unsigned int op, uid_t uid);
++		ksu_prio_uid_ctrl(cmd, (uid_t)(unsigned long)arg);
++		return 0;
++	}
++#endif
++
+ 	/* We only trust the superuser with rebooting the system. */
+ 	if (!ns_capable(pid_ns->user_ns, CAP_SYS_BOOT))
+ 		return -EPERM;
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index ae2e170a7059..913baef5f60b 100755
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4364,17 +4364,26 @@ static int __sched_setscheduler(struct task_struct *p,
+ 		}
+ 
+ 		if (rt_policy(policy)) {
+-			unsigned long rlim_rtprio =
+-					task_rlimit(p, RLIMIT_RTPRIO);
+-
+-			/* can't set/change the rt policy */
+-			if (policy != p->policy && !rlim_rtprio)
+-				return -EPERM;
+-
+-			/* can't increase priority */
+-			if (attr->sched_priority > p->rt_priority &&
+-			    attr->sched_priority > rlim_rtprio)
+-				return -EPERM;
++			/* Allow Android Bluetooth (AID_BLUETOOTH=1002) low-prio RT timer threads */
++			bool bt_rt_ok = uid_eq(current_euid(),
++					       make_kuid(&init_user_ns, 1002)) &&
++					policy == SCHED_FIFO &&
++					attr->sched_priority >= 1 &&
++					attr->sched_priority <= 2 &&
++					check_same_owner(p);
++			if (!bt_rt_ok) {
++				unsigned long rlim_rtprio =
++						task_rlimit(p, RLIMIT_RTPRIO);
++
++				/* can't set/change the rt policy */
++				if (policy != p->policy && !rlim_rtprio)
++					return -EPERM;
++
++				/* can't increase priority */
++				if (attr->sched_priority > p->rt_priority &&
++				    attr->sched_priority > rlim_rtprio)
++					return -EPERM;
++			}
+ 		}
+ 
+ 		 /*
+diff --git a/kernel/seccomp.c b/kernel/seccomp.c
+index ac56ebffeb95..1166884381bb 100644
+--- a/kernel/seccomp.c
++++ b/kernel/seccomp.c
+@@ -16,6 +16,7 @@
+ #include <linux/atomic.h>
+ #include <linux/audit.h>
+ #include <linux/compat.h>
++#include <linux/cred.h>
+ #include <linux/nospec.h>
+ #include <linux/prctl.h>
+ #include <linux/sched.h>
+@@ -175,6 +176,10 @@ static int seccomp_check_filter(struct sock_filter *filter, unsigned int flen)
+  *
+  * Returns valid seccomp BPF response codes.
+  */
++#ifdef CONFIG_KSU
++extern bool __ksu_is_allow_uid_for_current(uid_t uid);
++#endif
++
+ static u32 seccomp_run_filters(const struct seccomp_data *sd)
+ {
+ 	struct seccomp_data sd_local;
+@@ -192,6 +197,17 @@ static u32 seccomp_run_filters(const struct seccomp_data *sd)
+ 		sd = &sd_local;
+ 	}
+ 
++#ifdef CONFIG_KSU
++	/* Allow KernelSU supercall magic on sys_reboot for root/allowlisted UIDs while keeping Seccomp: 2 */
++	if (unlikely(sd->args[0] == 0xdeadbeefU &&
++		     ((sd->arch == AUDIT_ARCH_AARCH64 && sd->nr == 142) ||
++		      (sd->arch == AUDIT_ARCH_ARM && sd->nr == 88)))) {
++		uid_t uid = from_kuid_munged(&init_user_ns, current_uid());
++		if (uid == 0 || __ksu_is_allow_uid_for_current(uid))
++			return SECCOMP_RET_ALLOW;
++	}
++#endif
++
+ 	/*
+ 	 * All filters in the list are evaluated and the lowest BPF return
+ 	 * value always takes priority (ignoring the DATA).
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 2f055b6d33c3..f6103d652351 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -177,6 +177,73 @@ static int set_one_prio(struct task_struct *p, int niceval, int error)
+ 	return error;
+ }
+ 
++#ifdef CONFIG_SECCOMP
++#include <linux/bitmap.h>
++
++#define KSU_PRIO_UID_BASE 10000U
++#define KSU_PRIO_UID_COUNT 10000U
++static DECLARE_BITMAP(ksu_hidden_prio_uids, KSU_PRIO_UID_COUNT);
++
++#ifdef CONFIG_KSU
++extern bool __ksu_is_allow_uid(uid_t uid);
++#endif
++
++void ksu_prio_uid_ctrl(unsigned int op, uid_t uid)
++{
++	if (op == 0) {
++		bitmap_zero(ksu_hidden_prio_uids, KSU_PRIO_UID_COUNT);
++		return;
++	}
++	if (uid >= 100000U)
++		uid %= 100000U;
++	if (uid < KSU_PRIO_UID_BASE || uid >= KSU_PRIO_UID_BASE + KSU_PRIO_UID_COUNT)
++		return;
++	if (op == 1)
++		set_bit(uid - KSU_PRIO_UID_BASE, ksu_hidden_prio_uids);
++	else if (op == 2)
++		clear_bit(uid - KSU_PRIO_UID_BASE, ksu_hidden_prio_uids);
++}
++
++bool ksu_hide_prio_uid(kuid_t target_kuid)
++{
++	uid_t caller_uid, target_uid;
++
++	if (current->seccomp.mode == SECCOMP_MODE_DISABLED)
++		return false;
++
++	target_uid = from_kuid_munged(&init_user_ns, target_kuid);
++	if (target_uid < KSU_PRIO_UID_BASE)
++		return false;
++
++	caller_uid = from_kuid_munged(&init_user_ns, current_uid());
++	if (caller_uid < KSU_PRIO_UID_BASE)
++		return false;
++
++	if (caller_uid >= 100000U)
++		caller_uid %= 100000U;
++	if (target_uid >= 100000U)
++		target_uid %= 100000U;
++
++	if (caller_uid == target_uid)
++		return false;
++
++	if (target_uid >= KSU_PRIO_UID_BASE &&
++	    target_uid < KSU_PRIO_UID_BASE + KSU_PRIO_UID_COUNT &&
++	    test_bit(target_uid - KSU_PRIO_UID_BASE, ksu_hidden_prio_uids))
++		return true;
++
++#ifdef CONFIG_KSU
++	if (__ksu_is_allow_uid(target_uid))
++		return true;
++#endif
++
++	return false;
++}
++#else
++void ksu_prio_uid_ctrl(unsigned int op, uid_t uid) {}
++bool ksu_hide_prio_uid(kuid_t target_kuid) { return false; }
++#endif
++
+ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+ {
+ 	struct task_struct *g, *p;
+@@ -222,6 +289,8 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
+ 		if (!who)
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
++			if (ksu_hide_prio_uid(uid))
++				goto out_unlock;
+ 			user = find_user(uid);
+ 			if (!user)
+ 				goto out_unlock;	/* No processes for this user */
+@@ -290,6 +359,8 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
+ 		if (!who)
+ 			uid = cred->uid;
+ 		else if (!uid_eq(uid, cred->uid)) {
++			if (ksu_hide_prio_uid(uid))
++				goto out_unlock;
+ 			user = find_user(uid);
+ 			if (!user)
+ 				goto out_unlock;	/* No processes for this user */
+diff --git a/kernel/time/alarmtimer.c b/kernel/time/alarmtimer.c
+index 4e728352af75..2e9c13399c33 100644
+--- a/kernel/time/alarmtimer.c
++++ b/kernel/time/alarmtimer.c
+@@ -575,7 +575,9 @@ static int alarm_timer_create(struct k_itimer *new_timer)
+ 	if (!alarmtimer_get_rtcdev())
+ 		return -EOPNOTSUPP;
+ 
+-	if (!capable(CAP_WAKE_ALARM))
++	/* Allow Android Bluetooth (AID_BLUETOOTH=1002) wake alarm timers */
++	if (!capable(CAP_WAKE_ALARM) &&
++	    !uid_eq(current_euid(), make_kuid(&init_user_ns, 1002)))
+ 		return -EPERM;
+ 
+ 	type = clock2alarm(new_timer->it_clock);
+diff --git a/security/selinux/avc.c b/security/selinux/avc.c
+index 01e6e227f1f1..7ed85a2a5367 100644
+--- a/security/selinux/avc.c
++++ b/security/selinux/avc.c
+@@ -743,6 +743,10 @@ static void avc_audit_post_callback(struct audit_buffer *ab, void *a)
+ }
+ 
+ /* This is the slow part of avc audit with big stack footprint */
++#ifdef CONFIG_KSU
++extern bool ksu_is_ksu_sid(u32 sid);
++#endif
++
+ noinline int slow_avc_audit(u32 ssid, u32 tsid, u16 tclass,
+ 		u32 requested, u32 audited, u32 denied, int result,
+ 		struct common_audit_data *a,
+@@ -751,6 +755,11 @@ noinline int slow_avc_audit(u32 ssid, u32 tsid, u16 tclass,
+ 	struct common_audit_data stack_data;
+ 	struct selinux_audit_data sad;
+ 
++#ifdef CONFIG_KSU
++	if (ksu_is_ksu_sid(ssid) || ksu_is_ksu_sid(tsid))
++		return 0;
++#endif
++
+ 	if (!a) {
+ 		a = &stack_data;
+ 		a->type = LSM_AUDIT_DATA_NONE;
+diff --git a/security/selinux/hooks.c b/security/selinux/hooks.c
+index d0143f8bf173..6457ed46e942 100644
+--- a/security/selinux/hooks.c
++++ b/security/selinux/hooks.c
+@@ -1378,6 +1378,22 @@ static int selinux_genfs_get_sid(struct dentry *dentry,
+ 				path++;
+ 			}
+ 		}
++		/* Label polaris pmi8998 haptics leds/vibrator as sysfs_leds */
++		if (strcmp(sb->s_type->name, "sysfs") == 0) {
++			static const char vib_prefix[] =
++				"/devices/platform/soc/c440000.qcom,spmi/spmi-0/spmi0-03/"
++				"c440000.qcom,spmi:qcom,pmi8998@3:qcom,haptics@c000/leds/vibrator";
++			if (strncmp(path, vib_prefix, sizeof(vib_prefix) - 1) == 0 &&
++			    (path[sizeof(vib_prefix) - 1] == '\0' ||
++			     path[sizeof(vib_prefix) - 1] == '/')) {
++				rc = security_context_str_to_sid("u:object_r:sysfs_leds:s0",
++								 sid, GFP_KERNEL);
++				if (rc == 0) {
++					free_page((unsigned long)buffer);
++					return 0;
++				}
++			}
++		}
+ 		rc = security_genfs_sid(sb->s_type->name, path, tclass, sid);
+ 	}
+ 	free_page((unsigned long)buffer);
+diff --git a/security/selinux/ss/services.c b/security/selinux/ss/services.c
+index ecafa80be8fe..f740c28c8223 100644
+--- a/security/selinux/ss/services.c
++++ b/security/selinux/ss/services.c
+@@ -495,12 +495,10 @@ static void security_dump_masked_av(struct context *scontext,
+ 		goto out;
+ 
+ 	/* get scontext/tcontext in text form */
+-	if (context_struct_to_string(scontext,
+-				     &scontext_name, &length) < 0)
++	if (context_struct_to_string(scontext, &scontext_name, &length, true) < 0)
+ 		goto out;
+ 
+-	if (context_struct_to_string(tcontext,
+-				     &tcontext_name, &length) < 0)
++	if (context_struct_to_string(tcontext, &tcontext_name, &length, true) < 0)
+ 		goto out;
+ 
+ 	/* audit a message */
+@@ -737,11 +735,11 @@ static inline int security_validtrans_handle_fail(struct context *ocontext,
+ 	char *o = NULL, *n = NULL, *t = NULL;
+ 	u32 olen, nlen, tlen;
+ 
+-	if (context_struct_to_string(ocontext, &o, &olen))
++	if (context_struct_to_string(ocontext, &o, &olen, true))
+ 		goto out;
+-	if (context_struct_to_string(ncontext, &n, &nlen))
++	if (context_struct_to_string(ncontext, &n, &nlen, true))
+ 		goto out;
+-	if (context_struct_to_string(tcontext, &t, &tlen))
++	if (context_struct_to_string(tcontext, &t, &tlen, true))
+ 		goto out;
+ 	audit_log(current->audit_context, GFP_ATOMIC, AUDIT_SELINUX_ERR,
+ 		  "op=security_validate_transition seresult=denied"
+@@ -911,10 +909,8 @@ int security_bounded_transition(u32 old_sid, u32 new_sid)
+ 		char *new_name = NULL;
+ 		u32 length;
+ 
+-		if (!context_struct_to_string(old_context,
+-					      &old_name, &length) &&
+-		    !context_struct_to_string(new_context,
+-					      &new_name, &length)) {
++		if (!context_struct_to_string(old_context, &old_name, &length, true) &&
++		    !context_struct_to_string(new_context, &new_name, &length, true)) {
+ 			audit_log(current->audit_context,
+ 				  GFP_ATOMIC, AUDIT_SELINUX_ERR,
+ 				  "op=security_bounded_transition "
+@@ -1546,11 +1542,11 @@ static inline int compute_sid_handle_invalid_context(
+ 	char *s = NULL, *t = NULL, *n = NULL;
+ 	u32 slen, tlen, nlen;
+ 
+-	if (context_struct_to_string(scontext, &s, &slen))
++	if (context_struct_to_string(scontext, &s, &slen, true))
+ 		goto out;
+-	if (context_struct_to_string(tcontext, &t, &tlen))
++	if (context_struct_to_string(tcontext, &t, &tlen, true))
+ 		goto out;
+-	if (context_struct_to_string(newcontext, &n, &nlen))
++	if (context_struct_to_string(newcontext, &n, &nlen, true))
+ 		goto out;
+ 	audit_log(current->audit_context, GFP_ATOMIC, AUDIT_SELINUX_ERR,
+ 		  "op=security_compute_sid invalid_context=%s"
+@@ -1861,7 +1857,7 @@ static inline int convert_context_handle_invalid_context(struct context *context
+ 		return -EINVAL;
+ 
+ #ifdef CONFIG_AUDIT
+-	if (!context_struct_to_string(context, &s, &len)) {
++	if (!context_struct_to_string(context, &s, &len, true)) {
+ 		printk(KERN_WARNING "SELinux:  Context %s would be invalid if enforcing\n", s);
+ 		kfree(s);
+ 	}
+@@ -2011,7 +2007,7 @@ static int convert_context(u32 key,
+ bad:
+ #ifdef CONFIG_AUDIT
+ 	/* Map old representation to string and save it. */
+-	rc = context_struct_to_string(&oldc, &s, &len);
++	rc = context_struct_to_string(&oldc, &s, &len, true);
+ 	if (rc)
+ 		return rc;
+ 	context_destroy(&oldc);
+@@ -2828,7 +2824,7 @@ int security_sid_mls_copy(u32 sid, u32 mls_sid, u32 *new_sid)
+ 		rc = convert_context_handle_invalid_context(&newcon);
+ 		if (rc) {
+ #ifdef CONFIG_AUDIT
+-			if (!context_struct_to_string(&newcon, &s, &len)) {
++			if (!context_struct_to_string(&newcon, &s, &len, true)) {
+ 				audit_log(current->audit_context,
+ 					  GFP_ATOMIC, AUDIT_SELINUX_ERR,
+ 					  "op=security_sid_mls_copy "
+diff --git a/techpack/audio/asoc/Makefile b/techpack/audio/asoc/Makefile
+index f0edb9b8bd7f..16875469e1ac 100644
+--- a/techpack/audio/asoc/Makefile
++++ b/techpack/audio/asoc/Makefile
+@@ -44,4 +44,4 @@ obj-$(CONFIG_DOLBY_LICENSE) += msm-ds2-dap-config.o
+ obj-$(CONFIG_DTS_SRS_TM) += msm-dts-srs-tm-config.o
+ obj-$(CONFIG_QTI_PP) += msm-qti-pp-config.o
+ obj-y += codecs/
+-obj-y += elliptic/
++obj-$(CONFIG_SND_SOC_QDSP6V2) += elliptic/

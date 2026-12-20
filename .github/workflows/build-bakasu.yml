@@ -1,0 +1,136 @@
+name: Build Polaris BakaSU Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      bakasu_ref:
+        description: 'BakaSU branch, tag, or commit SHA (default: main)'
+        required: false
+        default: 'main'
+        type: string
+      publish_release:
+        description: 'Also publish a GitHub Release with flashable zip'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout kernel repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git kmod libelf-dev \
+            libssl-dev python2 python3 unzip zip
+
+      - name: Cache & setup Android NDK r21e (Clang 9.0.9 + binutils 4.9)
+        id: cache-ndk
+        uses: actions/cache@v4
+        with:
+          path: ~/ndk/android-ndk-r21e
+          key: android-ndk-r21e-linux-x86_64
+
+      - name: Download Android NDK r21e
+        if: steps.cache-ndk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/ndk
+          curl -fL --retry 3 -o /tmp/ndk-r21e.zip \
+            https://dl.google.com/android/repository/android-ndk-r21e-linux-x86_64.zip
+          unzip -q /tmp/ndk-r21e.zip -d ~/ndk
+          rm -f /tmp/ndk-r21e.zip
+
+      - name: Sync latest BakaSU & apply polaris 4.9 patch
+        id: bakasu
+        run: |
+          REF="${{ github.event.inputs.bakasu_ref || 'main' }}"
+          rm -rf KernelSU drivers/kernelsu
+          git clone https://github.com/Baka-SU/BakaSU.git KernelSU
+          git -C KernelSU checkout "$REF"
+          BAKASU_SHA="$(git -C KernelSU rev-parse --short=8 HEAD)"
+          BAKASU_MSG="$(git -C KernelSU log -1 --pretty=%s)"
+          echo "sha=$BAKASU_SHA" >> "$GITHUB_OUTPUT"
+          echo "msg=$BAKASU_MSG" >> "$GITHUB_OUTPUT"
+          echo "BakaSU HEAD: $BAKASU_SHA ($BAKASU_MSG)"
+          git -C KernelSU apply --check "$GITHUB_WORKSPACE/polaris/patches/bakasu-polaris.patch"
+          git -C KernelSU apply "$GITHUB_WORKSPACE/polaris/patches/bakasu-polaris.patch"
+          ln -s ../KernelSU/kernel drivers/kernelsu
+
+      - name: Compile kernel Image.gz-dtb & prio-uid-ctl
+        env:
+          KBUILD_BUILD_USER: builder
+          KBUILD_BUILD_HOST: mi-server
+          KBUILD_BUILD_TIMESTAMP: "Thu Nov 2 16:15:51 CST 2023"
+          KBUILD_BUILD_VERSION: "1"
+        run: |
+          NDK="$HOME/ndk/android-ndk-r21e"
+          export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$NDK/toolchains/aarch64-linux-android-4.9/prebuilt/linux-x86_64/bin:$NDK/toolchains/arm-linux-androideabi-4.9/prebuilt/linux-x86_64/bin:$PATH"
+          mkdir -p out
+          cp arch/arm64/configs/polaris_hyperos_bakasu_defconfig out/.config
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            SUBARCH=arm64
+            CC=clang
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CROSS_COMPILE=aarch64-linux-android-
+            CROSS_COMPILE_ARM32=arm-linux-androideabi-
+            HOSTCC=gcc
+            HOSTCXX=g++
+          )
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+          make -j"$(nproc)" "${MAKE_ARGS[@]}" Image.gz
+
+          cat out/arch/arm64/boot/Image.gz polaris/dtb/polaris-hyperos-clean.dtb > out/Image.gz-dtb
+          aarch64-linux-android29-clang -O2 -static -Wall -Wextra \
+            polaris/tools/prio-uid-ctl.c -o out/prio-uid-ctl
+          cp out/.config out/config-polaris-hyperos-bakasu
+
+      - name: Package AnyKernel3 flashable zip
+        id: pack
+        run: |
+          DATE_TAG="$(date -u +%Y%m%d)"
+          BAKASU_SHA="${{ steps.bakasu.outputs.sha }}"
+          ZIP_NAME="AK3-polaris-hyperos-4.9.276-perf-bakasu-${BAKASU_SHA}-${DATE_TAG}.zip"
+          echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+          echo "tag=bakasu-${BAKASU_SHA}-${DATE_TAG}" >> "$GITHUB_OUTPUT"
+
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git out/ak3
+          rm -rf out/ak3/.git
+          cp polaris/anykernel/anykernel.sh out/ak3/anykernel.sh
+          cp out/Image.gz-dtb out/ak3/Image.gz-dtb
+
+          mkdir -p release
+          (cd out/ak3 && zip -r9 "$GITHUB_WORKSPACE/release/$ZIP_NAME" ./*)
+          cp out/Image.gz-dtb out/prio-uid-ctl out/config-polaris-hyperos-bakasu release/
+          cp polaris/scripts/sync-hidden-uids.sh polaris/scripts/polaris-tune.sh release/
+          (cd release && sha256sum "$ZIP_NAME" Image.gz-dtb prio-uid-ctl > SHA256SUMS.txt)
+          ls -lh release/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: polaris-bakasu-${{ steps.bakasu.outputs.sha }}
+          path: release/*
+          retention-days: 30
+
+      - name: Publish GitHub Release (optional)
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pack.outputs.tag }}
+          name: "Polaris HyperOS Kernel (BakaSU ${{ steps.bakasu.outputs.sha }})"
+          body: |
+            - **Base kernel**: `4.9.276-perf-gd5d1f875e6f9` (Xiaomi MIX 2S / `polaris`, HyperOS Android 13)
+            - **BakaSU commit**: `${{ steps.bakasu.outputs.sha }}` — ${{ steps.bakasu.outputs.msg }}
+            - **Features**: Enforcing SELinux, KPTI & branch predictor hardening, LZ4 ZRAM, PSI, OverlayFS, Seccomp 2 preserved, Wi-Fi DFS / BT / Haptics fixes, kernel-level hidden-UID prio filter & KSU AVC audit suppression.
+          files: release/*
