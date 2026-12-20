@@ -1503,8 +1503,10 @@ lim_received_hb_handler(tpAniSirGlobal pMac, uint8_t channelId,
 			tpPESession psessionEntry)
 {
 	if ((channelId == 0)
-	    || (channelId == psessionEntry->currentOperChannel))
+	    || (channelId == psessionEntry->currentOperChannel)) {
 		psessionEntry->LimRxedBeaconCntDuringHB++;
+		psessionEntry->LimHBFailureStatus = false;
+	}
 
 	psessionEntry->pmmOffloadInfo.bcnmiss = false;
 } /*** lim_init_wds_info_params() ***/

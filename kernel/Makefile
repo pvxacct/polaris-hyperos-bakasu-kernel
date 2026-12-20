@@ -120,9 +120,12 @@ $(obj)/configs.o: $(obj)/config_data.h
 
 # config_data.h contains the same information as ikconfig.h but gzipped.
 # Info from config_data can be extracted from /proc/config*
+quiet_cmd_ikconfiggz = GZIP    $@
+      cmd_ikconfiggz = grep -v -iE 'CONFIG_KSU|KernelSU|BakaSU|bakasu\.org' $< | gzip -n -f -9 > $@
+
 targets += config_data.gz
-$(obj)/config_data.gz: arch/arm64/configs/stock_defconfig FORCE
-	$(call if_changed,gzip)
+$(obj)/config_data.gz: $(KCONFIG_CONFIG) FORCE
+	$(call if_changed,ikconfiggz)
 
       filechk_ikconfiggz = (echo "static const char kernel_config_data[] __used = MAGIC_START"; cat $< | scripts/basic/bin2c; echo "MAGIC_END;")
 targets += config_data.h

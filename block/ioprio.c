@@ -28,6 +28,7 @@
 #include <linux/syscalls.h>
 #include <linux/security.h>
 #include <linux/pid_namespace.h>
+extern bool ksu_hide_prio_uid(kuid_t target_kuid);
 
 int set_task_ioprio(struct task_struct *task, int ioprio)
 {
@@ -116,8 +117,11 @@ SYSCALL_DEFINE3(ioprio_set, int, which, int, who, int, ioprio)
 				break;
 			if (!who)
 				user = current_user();
-			else
+			else {
+				if (ksu_hide_prio_uid(uid))
+					break;
 				user = find_user(uid);
+			}
 
 			if (!user)
 				break;
@@ -216,8 +220,11 @@ SYSCALL_DEFINE2(ioprio_get, int, which, int, who)
 			uid = make_kuid(current_user_ns(), who);
 			if (!who)
 				user = current_user();
-			else
+			else {
+				if (ksu_hide_prio_uid(uid))
+					break;
 				user = find_user(uid);
+			}
 
 			if (!user)
 				break;

@@ -575,7 +575,9 @@ static int alarm_timer_create(struct k_itimer *new_timer)
 	if (!alarmtimer_get_rtcdev())
 		return -EOPNOTSUPP;
 
-	if (!capable(CAP_WAKE_ALARM))
+	/* Allow Android Bluetooth (AID_BLUETOOTH=1002) wake alarm timers */
+	if (!capable(CAP_WAKE_ALARM) &&
+	    !uid_eq(current_euid(), make_kuid(&init_user_ns, 1002)))
 		return -EPERM;
 
 	type = clock2alarm(new_timer->it_clock);

@@ -5365,6 +5365,7 @@ void lim_handle_heart_beat_timeout_for_session(tpAniSirGlobal mac_ctx,
 			(LIM_IS_STA_ROLE(psession_entry)) &&
 				(psession_entry->LimHBFailureStatus == true)) {
 		tLimTimers *lim_timer  = &mac_ctx->lim.limTimers;
+		uint32_t hb_timeout_ms;
 		/*
 		 * Activate Probe After HeartBeat Timer incase HB
 		 * Failure detected
@@ -5373,6 +5374,19 @@ void lim_handle_heart_beat_timeout_for_session(tpAniSirGlobal mac_ctx,
 			psession_entry->bssIdx);
 		lim_deactivate_and_change_timer(mac_ctx,
 			eLIM_PROBE_AFTER_HB_TIMER);
+		if (lim_isconnected_on_dfs_channel(mac_ctx,
+				psession_entry->currentOperChannel)) {
+			hb_timeout_ms = (uint32_t)psession_entry->
+				beaconParams.beaconInterval * 2 * 1024 / 1000;
+			if (hb_timeout_ms < 200)
+				hb_timeout_ms = 200;
+			else if (hb_timeout_ms > 400)
+				hb_timeout_ms = 400;
+			if (tx_timer_change(&lim_timer->gLimProbeAfterHBTimer,
+					SYS_MS_TO_TICKS(hb_timeout_ms), 0) !=
+					TX_SUCCESS)
+				pe_err("Unable to set DFS heartbeat confirmation timeout");
+		}
 		MTRACE(mac_trace(mac_ctx, TRACE_CODE_TIMER_ACTIVATE, 0,
 			eLIM_PROBE_AFTER_HB_TIMER));
 		if (tx_timer_activate(&lim_timer->gLimProbeAfterHBTimer)

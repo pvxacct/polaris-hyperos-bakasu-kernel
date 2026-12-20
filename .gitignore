@@ -130,3 +130,12 @@ kernel/configs/android-*.cfg
 #Ignoring Android.bp link file
 #
 Android.bp
+
+# Dynamically fetched BakaSU source & build outputs
+/KernelSU/
+/drivers/kernelsu
+/out/
+/AnyKernel3/
+/release/
+!.github/
+!.github/**

@@ -177,6 +177,73 @@ out:
 	return error;
 }
 
+#ifdef CONFIG_SECCOMP
+#include <linux/bitmap.h>
+
+#define KSU_PRIO_UID_BASE 10000U
+#define KSU_PRIO_UID_COUNT 10000U
+static DECLARE_BITMAP(ksu_hidden_prio_uids, KSU_PRIO_UID_COUNT);
+
+#ifdef CONFIG_KSU
+extern bool __ksu_is_allow_uid(uid_t uid);
+#endif
+
+void ksu_prio_uid_ctrl(unsigned int op, uid_t uid)
+{
+	if (op == 0) {
+		bitmap_zero(ksu_hidden_prio_uids, KSU_PRIO_UID_COUNT);
+		return;
+	}
+	if (uid >= 100000U)
+		uid %= 100000U;
+	if (uid < KSU_PRIO_UID_BASE || uid >= KSU_PRIO_UID_BASE + KSU_PRIO_UID_COUNT)
+		return;
+	if (op == 1)
+		set_bit(uid - KSU_PRIO_UID_BASE, ksu_hidden_prio_uids);
+	else if (op == 2)
+		clear_bit(uid - KSU_PRIO_UID_BASE, ksu_hidden_prio_uids);
+}
+
+bool ksu_hide_prio_uid(kuid_t target_kuid)
+{
+	uid_t caller_uid, target_uid;
+
+	if (current->seccomp.mode == SECCOMP_MODE_DISABLED)
+		return false;
+
+	target_uid = from_kuid_munged(&init_user_ns, target_kuid);
+	if (target_uid < KSU_PRIO_UID_BASE)
+		return false;
+
+	caller_uid = from_kuid_munged(&init_user_ns, current_uid());
+	if (caller_uid < KSU_PRIO_UID_BASE)
+		return false;
+
+	if (caller_uid >= 100000U)
+		caller_uid %= 100000U;
+	if (target_uid >= 100000U)
+		target_uid %= 100000U;
+
+	if (caller_uid == target_uid)
+		return false;
+
+	if (target_uid >= KSU_PRIO_UID_BASE &&
+	    target_uid < KSU_PRIO_UID_BASE + KSU_PRIO_UID_COUNT &&
+	    test_bit(target_uid - KSU_PRIO_UID_BASE, ksu_hidden_prio_uids))
+		return true;
+
+#ifdef CONFIG_KSU
+	if (__ksu_is_allow_uid(target_uid))
+		return true;
+#endif
+
+	return false;
+}
+#else
+void ksu_prio_uid_ctrl(unsigned int op, uid_t uid) {}
+bool ksu_hide_prio_uid(kuid_t target_kuid) { return false; }
+#endif
+
 SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
 {
 	struct task_struct *g, *p;
@@ -222,6 +289,8 @@ SYSCALL_DEFINE3(setpriority, int, which, int, who, int, niceval)
 		if (!who)
 			uid = cred->uid;
 		else if (!uid_eq(uid, cred->uid)) {
+			if (ksu_hide_prio_uid(uid))
+				goto out_unlock;
 			user = find_user(uid);
 			if (!user)
 				goto out_unlock;	/* No processes for this user */
@@ -290,6 +359,8 @@ SYSCALL_DEFINE2(getpriority, int, which, int, who)
 		if (!who)
 			uid = cred->uid;
 		else if (!uid_eq(uid, cred->uid)) {
+			if (ksu_hide_prio_uid(uid))
+				goto out_unlock;
 			user = find_user(uid);
 			if (!user)
 				goto out_unlock;	/* No processes for this user */

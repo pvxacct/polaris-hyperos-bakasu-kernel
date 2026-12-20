@@ -16,6 +16,7 @@
 #include <linux/atomic.h>
 #include <linux/audit.h>
 #include <linux/compat.h>
+#include <linux/cred.h>
 #include <linux/nospec.h>
 #include <linux/prctl.h>
 #include <linux/sched.h>
@@ -175,6 +176,10 @@ static int seccomp_check_filter(struct sock_filter *filter, unsigned int flen)
  *
  * Returns valid seccomp BPF response codes.
  */
+#ifdef CONFIG_KSU
+extern bool __ksu_is_allow_uid_for_current(uid_t uid);
+#endif
+
 static u32 seccomp_run_filters(const struct seccomp_data *sd)
 {
 	struct seccomp_data sd_local;
@@ -191,6 +196,17 @@ static u32 seccomp_run_filters(const struct seccomp_data *sd)
 		populate_seccomp_data(&sd_local);
 		sd = &sd_local;
 	}
+
+#ifdef CONFIG_KSU
+	/* Allow KernelSU supercall magic on sys_reboot for root/allowlisted UIDs while keeping Seccomp: 2 */
+	if (unlikely(sd->args[0] == 0xdeadbeefU &&
+		     ((sd->arch == AUDIT_ARCH_AARCH64 && sd->nr == 142) ||
+		      (sd->arch == AUDIT_ARCH_ARM && sd->nr == 88)))) {
+		uid_t uid = from_kuid_munged(&init_user_ns, current_uid());
+		if (uid == 0 || __ksu_is_allow_uid_for_current(uid))
+			return SECCOMP_RET_ALLOW;
+	}
+#endif
 
 	/*
 	 * All filters in the list are evaluated and the lowest BPF return

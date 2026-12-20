@@ -1378,6 +1378,22 @@ static int selinux_genfs_get_sid(struct dentry *dentry,
 				path++;
 			}
 		}
+		/* Label polaris pmi8998 haptics leds/vibrator as sysfs_leds */
+		if (strcmp(sb->s_type->name, "sysfs") == 0) {
+			static const char vib_prefix[] =
+				"/devices/platform/soc/c440000.qcom,spmi/spmi-0/spmi0-03/"
+				"c440000.qcom,spmi:qcom,pmi8998@3:qcom,haptics@c000/leds/vibrator";
+			if (strncmp(path, vib_prefix, sizeof(vib_prefix) - 1) == 0 &&
+			    (path[sizeof(vib_prefix) - 1] == '\0' ||
+			     path[sizeof(vib_prefix) - 1] == '/')) {
+				rc = security_context_str_to_sid("u:object_r:sysfs_leds:s0",
+								 sid, GFP_KERNEL);
+				if (rc == 0) {
+					free_page((unsigned long)buffer);
+					return 0;
+				}
+			}
+		}
 		rc = security_genfs_sid(sb->s_type->name, path, tclass, sid);
 	}
 	free_page((unsigned long)buffer);

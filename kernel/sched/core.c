@@ -4364,17 +4364,26 @@ recheck:
 		}
 
 		if (rt_policy(policy)) {
-			unsigned long rlim_rtprio =
-					task_rlimit(p, RLIMIT_RTPRIO);
+			/* Allow Android Bluetooth (AID_BLUETOOTH=1002) low-prio RT timer threads */
+			bool bt_rt_ok = uid_eq(current_euid(),
+					       make_kuid(&init_user_ns, 1002)) &&
+					policy == SCHED_FIFO &&
+					attr->sched_priority >= 1 &&
+					attr->sched_priority <= 2 &&
+					check_same_owner(p);
+			if (!bt_rt_ok) {
+				unsigned long rlim_rtprio =
+						task_rlimit(p, RLIMIT_RTPRIO);
 
-			/* can't set/change the rt policy */
-			if (policy != p->policy && !rlim_rtprio)
-				return -EPERM;
+				/* can't set/change the rt policy */
+				if (policy != p->policy && !rlim_rtprio)
+					return -EPERM;
 
-			/* can't increase priority */
-			if (attr->sched_priority > p->rt_priority &&
-			    attr->sched_priority > rlim_rtprio)
-				return -EPERM;
+				/* can't increase priority */
+				if (attr->sched_priority > p->rt_priority &&
+				    attr->sched_priority > rlim_rtprio)
+					return -EPERM;
+			}
 		}
 
 		 /*

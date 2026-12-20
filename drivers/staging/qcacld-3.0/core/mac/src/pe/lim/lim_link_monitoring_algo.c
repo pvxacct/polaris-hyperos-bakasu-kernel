@@ -374,7 +374,7 @@ lim_tear_down_link_with_ap(tpAniSirGlobal pMac, uint8_t sessionId,
 	 */
 	psessionEntry->pmmOffloadInfo.bcnmiss = false;
 
-	pe_info("No ProbeRsp from AP after HB failure for pe/sme id %d/%d",
+	pe_info("Heartbeat confirmation timed out for pe/sme id %d/%d",
 		psessionEntry->peSessionId, psessionEntry->smeSessionId);
 
 	/* Announce loss of link to Roaming algorithm */
@@ -527,14 +527,13 @@ void lim_handle_heart_beat_failure(tpAniSirGlobal mac_ctx,
 					session->dot11mode, NULL, NULL);
 			}
 		} else {
-			pe_debug("HB missed from AP on DFS channel");
+			pe_debug("DFS heartbeat missed; waiting for beacon confirmation");
 			/*
-			 * Connected on DFS channel so should not send the
-			 * probe request tear down the link directly
+			 * Do not probe on DFS. Give the AP a short window to
+			 * deliver the next beacon before tearing down the link.
 			 */
-			lim_tear_down_link_with_ap(mac_ctx,
-				session->peSessionId,
-				eSIR_BEACON_MISSED);
+			session->LimHBFailureStatus = true;
+			limResetHBPktCount(session);
 		}
 	} else {
 		/**
